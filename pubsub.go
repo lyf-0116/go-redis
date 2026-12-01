@@ -66,6 +66,198 @@ type PubSub struct {
 
 	// In-place re-authentication pending reply count (RESP3)
 	authPending int
+
+	// subBatches is the FIFO ledger of subscription-family commands written
+	// through _subscribe whose receipts have not yet been settled by the
+	// exclusive Receive reader. _subscribe only records batches (the pending
+	// claims) and never reads a reply; ReceiveTimeout settles them as frames
+	// arrive. A definitive permission rejection evicts the batch's channels
+	// from the registration maps so reconnect replay never resends them.
+	// Guarded by mu.
+	subBatches []*subBatch
+
+	// permErr holds the first definitive permanent subscription failure
+	// reconciled from a receipt (e.g. a Redis ACL NOPERM). It is sticky for
+	// the handle's lifetime and exposed via PermanentErr for tests/inspection.
+	// Guarded by mu.
+	permErr error
+}
+
+// subBatch records one subscription-family command and the channels it was
+// sent with. A SUBSCRIBE with N channels yields one confirmation frame per
+// channel on success; a server may instead answer the whole command with a
+// single error (Redis 8 rejects an ACL-denied multi-channel batch atomically,
+// as verified against Redis 8.0). The Receive loop settles the batch frame by
+// frame and attributes a terminal error to the batch as a whole.
+type subBatch struct {
+	// kind is the command/reply family: subscribe, psubscribe, ssubscribe,
+	// unsubscribe, punsubscribe or sunsubscribe.
+	kind string
+	// channels are the command arguments in wire order. Empty for a
+	// zero-argument unsubscribe, which still produces one confirmation.
+	channels []string
+	// cn is the connection generation the command was written on. Batches
+	// bound to a closed/replaced generation are pruned during settlement
+	// and cleared in closeTheCn.
+	cn *pool.Conn
+	// received is the number of subscription-family frames settled against
+	// this batch.
+	received int
+}
+
+// expectedReceipts reports how many subscription-family frames the command
+// produces on a fully successful reply stream.
+func (b *subBatch) expectedReceipts() int {
+	if n := len(b.channels); n > 0 {
+		return n
+	}
+	return 1
+}
+
+// subReplyIdentity extracts the family and channel from a parsed
+// subscription/unsubscription confirmation array. It mirrors the parsing in
+// newMessage but is used by the receipt ledger.
+func subReplyIdentity(reply interface{}) (kind, channel string, ok bool) {
+	arr, ok := reply.([]interface{})
+	if !ok || len(arr) < 2 {
+		return "", "", false
+	}
+	kind, ok = arr[0].(string)
+	if !ok {
+		return "", "", false
+	}
+	switch kind {
+	case "subscribe", "unsubscribe", "psubscribe", "punsubscribe",
+		"ssubscribe", "sunsubscribe":
+	default:
+		return "", "", false
+	}
+	// The channel can be nil for a zero-argument unsubscribe.
+	channel, _ = arr[1].(string)
+	return kind, channel, true
+}
+
+// isPermanentPubSubError reports whether a Receive error is a definitive,
+// non-transport subscription failure that reconnecting with the same state
+// will not heal — today this is a Redis ACL permission denial (NOPERM).
+// The Channel pump closes its output channel on such errors instead of
+// retrying forever. Transport failures (EOF/reset, deadlines, context
+// cancellation) and retryable server errors return false and keep the
+// reconnect/retry path alive so self-healing subscriptions are not killed.
+func isPermanentPubSubError(err error) bool {
+	return proto.IsPermissionError(err)
+}
+
+// PermanentErr returns the first definitive permanent subscription failure
+// reconciled by the Receive loop (for example an ACL NOPERM), or nil if no
+// such receipt has been processed.
+func (c *PubSub) PermanentErr() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.permErr
+}
+
+// appendSubBatchLocked records the pending receipts for one subscription
+// command. The caller must hold c.mu; every _subscribe caller does.
+func (c *PubSub) appendSubBatchLocked(cn *pool.Conn, kind string, channels []string) {
+	c.subBatches = append(c.subBatches, &subBatch{
+		kind:     kind,
+		channels: append([]string(nil), channels...),
+		cn:       cn,
+	})
+}
+
+// pruneSubBatchesForConnLocked drops ledger entries bound to a connection
+// generation other than cn (for example a failed dial/resubscribe whose conn
+// was closed before c.cn was installed). Caller holds c.mu.
+func (c *PubSub) pruneSubBatchesForConnLocked(cn *pool.Conn) {
+	if len(c.subBatches) == 0 {
+		return
+	}
+	kept := c.subBatches[:0]
+	for _, batch := range c.subBatches {
+		if batch.cn == cn {
+			kept = append(kept, batch)
+		}
+	}
+	c.subBatches = kept
+}
+
+// settleSubReply accounts for one successfully parsed subscription-family
+// reply. Confirmation frames are FIFO and echo the command verb; advancing
+// the matching batch keeps the ledger aligned so a later error is attributed
+// to the correct command. This runs on the exclusive Receive reader.
+func (c *PubSub) settleSubReply(cn *pool.Conn, reply interface{}) {
+	kind, _, ok := subReplyIdentity(reply)
+	if !ok {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pruneSubBatchesForConnLocked(cn)
+	for i, batch := range c.subBatches {
+		if batch.cn != cn || batch.kind != kind {
+			continue
+		}
+		batch.received++
+		if batch.received >= batch.expectedReceipts() {
+			c.subBatches = append(c.subBatches[:i], c.subBatches[i+1:]...)
+		}
+		return
+	}
+}
+
+// settleSubReadError accounts for a reply that decoded as an error. A
+// definitive permission error (ACL NOPERM) rejects the earliest outstanding
+// subscription command on this connection: its channels are evicted from the
+// registration maps so reconnect replay and the newConn channel list never
+// resend them, and the permanent cause is recorded for the Channel pump.
+// Transport errors and other server errors do not evict anything — transient
+// jitter must not be counted as a rejection; the existing reconnect path
+// replays the registration and the Channel keeps running.
+func (c *PubSub) settleSubReadError(cn *pool.Conn, err error) {
+	if err == nil || !proto.IsPermissionError(err) {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pruneSubBatchesForConnLocked(cn)
+	for i, batch := range c.subBatches {
+		if batch.cn != cn {
+			continue
+		}
+		c.rejectSubBatchLocked(batch, err)
+		c.subBatches = append(c.subBatches[:i], c.subBatches[i+1:]...)
+		return
+	}
+	// A NOPERM answering a non-subscription command (e.g. a health PING) is
+	// still a permanent failure for this handle's Channel.
+	if c.permErr == nil {
+		c.permErr = err
+	}
+}
+
+// rejectSubBatchLocked evicts a rejected batch's channels from the matching
+// registration map and records the permanent cause. Caller holds c.mu.
+func (c *PubSub) rejectSubBatchLocked(batch *subBatch, cause error) {
+	var registry map[string]struct{}
+	switch batch.kind {
+	case "psubscribe", "punsubscribe":
+		registry = c.patterns
+	case "ssubscribe", "sunsubscribe":
+		registry = c.schannels
+	default: // "subscribe" and "unsubscribe"
+		registry = c.channels
+	}
+	for _, channel := range batch.channels {
+		delete(registry, channel)
+	}
+	if c.permErr == nil {
+		c.permErr = fmt.Errorf("redis: pubsub %s rejected: %w", batch.kind, cause)
+	}
+	internal.Logger.Printf(context.Background(),
+		"redis: pubsub %s channels %v rejected permanently: %v",
+		batch.kind, batch.channels, cause)
 }
 
 func (c *PubSub) init() {
@@ -186,6 +378,10 @@ func (c *PubSub) _subscribe(
 		args = append(args, channel)
 	}
 	cmd := NewSliceCmd(ctx, args...)
+	// Record the pending claims before writing: _subscribe stays write-only;
+	// the receipts are read exclusively by ReceiveTimeout, which settles the
+	// ledger. Every caller already holds c.mu.
+	c.appendSubBatchLocked(cn, redisCmd, channels)
 	return c.writeCmd(ctx, cn, cmd)
 }
 
@@ -263,6 +459,10 @@ func (c *PubSub) closeTheCn(reason error) error {
 	c.cn.SetPubSubReAuth(nil)
 	c.authPending = 0
 	c.cmd = nil
+	// All ledger entries belong to the closing connection generation; its
+	// replies can no longer be read. A following reconnect re-enqueues the
+	// confirmed registration via resubscribe.
+	c.subBatches = nil
 	err := c.closeConn(c.cn)
 	c.cn = nil
 	return err
@@ -583,6 +783,10 @@ func (c *PubSub) ReceiveTimeout(ctx context.Context, timeout time.Duration) (int
 		})
 
 		if err != nil {
+			// Settle the receipt ledger from the consumed frame before the
+			// generic error/reconnect handling: a NOPERM rejection evicts the
+			// channel from the registration table.
+			c.settleSubReadError(cn, err)
 			if isRedisError(err) {
 				c.mu.Lock()
 				if c.authPending > 0 {
@@ -609,6 +813,11 @@ func (c *PubSub) ReceiveTimeout(ctx context.Context, timeout time.Duration) (int
 
 		break
 	}
+
+	// The frame is a subscription/unsubscription confirmation (or any other
+	// reply). Let the exclusive Receive reader settle the claim ledger so the
+	// FIFO batch state stays aligned for subsequent error attribution.
+	c.settleSubReply(cn, cmd.Val())
 
 	c.releaseConnWithLock(ctx, cn, err, timeout > 0)
 
@@ -673,6 +882,12 @@ func (c *PubSub) getContext() context.Context {
 // is blocked full for 1 minute the message is dropped.
 // Receive* APIs can not be used after channel is created.
 //
+// A subscription receipt that is a definitive permanent error (for example
+// Redis ACL NOPERM on the channel) closes the returned channel immediately
+// instead of being retried forever; callers can inspect PubSub.PermanentErr.
+// Transport errors (connection drops, timeouts) still trigger reconnect and
+// resubscribe and do not close the channel.
+//
 // If the PubSub was created with a sticky error (e.g. Ring subscribe on empty
 // ring or shard lookup failure), or if Channel is called after
 // ChannelWithSubscriptions, a warning is logged and an already-closed channel is
@@ -722,6 +937,10 @@ func (c *PubSub) ChannelSize(size int) <-chan *Message {
 // ChannelWithSubscriptions is like Channel, but message type can be either
 // *Subscription or *Message. Subscription messages can be used to detect
 // reconnections.
+//
+// As with Channel, a definitive permanent subscription error (e.g. ACL
+// NOPERM) closes the returned channel; transport errors keep the reconnect
+// loop alive.
 //
 // If the PubSub was created with a sticky error (e.g. Ring subscribe on empty
 // ring or shard lookup failure), or if ChannelWithSubscriptions is called after
@@ -853,6 +1072,10 @@ type channel struct {
 	msgCh chan *Message
 	allCh chan interface{}
 	ping  chan struct{}
+	// stop is closed when the message pump exits terminally (PubSub close or
+	// a permanent subscription error), stopping the health-check goroutine so
+	// it does not keep pinging a connection whose reader pump is gone.
+	stop chan struct{}
 
 	chanSize         int
 	chanSendTimeout  time.Duration
@@ -870,6 +1093,7 @@ func newChannel(pubSub *PubSub, opts ...ChannelOption) *channel {
 		checkInterval:    3 * time.Second,
 		pingTimeout:      5 * time.Second,
 		reconnectTimeout: 10 * time.Second,
+		stop:             make(chan struct{}),
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -907,6 +1131,8 @@ func (c *channel) initHealthCheck() {
 					reconnectCancel()
 					c.pubSub.mu.Unlock()
 				}
+			case <-c.stop:
+				return
 			case <-c.pubSub.exit:
 				return
 			}
@@ -920,6 +1146,7 @@ func (c *channel) initMsgChan() {
 	c.msgCh = make(chan *Message, c.chanSize)
 
 	go func() {
+		defer close(c.stop)
 		timer := time.NewTimer(time.Minute)
 		timer.Stop()
 
@@ -928,6 +1155,12 @@ func (c *channel) initMsgChan() {
 			msg, err := c.pubSub.Receive(ctx)
 			if err != nil {
 				if err == pool.ErrClosed {
+					close(c.msgCh)
+					return
+				}
+				if isPermanentPubSubError(err) {
+					internal.Logger.Printf(ctx,
+						"redis: pubsub %v closed after permanent subscription error: %v", c, err)
 					close(c.msgCh)
 					return
 				}
@@ -977,6 +1210,7 @@ func (c *channel) initAllChan() {
 	c.allCh = make(chan interface{}, c.chanSize)
 
 	go func() {
+		defer close(c.stop)
 		timer := time.NewTimer(time.Minute)
 		timer.Stop()
 
@@ -985,6 +1219,12 @@ func (c *channel) initAllChan() {
 			msg, err := c.pubSub.Receive(ctx)
 			if err != nil {
 				if err == pool.ErrClosed {
+					close(c.allCh)
+					return
+				}
+				if isPermanentPubSubError(err) {
+					internal.Logger.Printf(ctx,
+						"redis: pubsub %v closed after permanent subscription error: %v", c, err)
 					close(c.allCh)
 					return
 				}
