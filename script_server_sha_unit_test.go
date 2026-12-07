@@ -32,14 +32,36 @@ type fakeScripter struct {
 	// If set, the first EvalSha/EvalShaRO returns a NOSCRIPT error.
 	failFirstEvalShaWithNoScr   bool
 	failFirstEvalShaROWithNoScr bool
+
+	// failEvalShaWithNoScr makes every EvalSha answer NOSCRIPT until it is
+	// cleared (mirrors a shard whose script cache stays cold).
+	failEvalShaWithNoScr   bool
+	failEvalShaROWithNoScr bool
+
+	// scriptLoadErr, when set, makes ScriptLoad fail; Run must then keep
+	// progress with the EVAL fallback.
+	scriptLoadErr error
+
+	// queuedLoad makes ScriptLoad answer with an empty digest, as a buffered
+	// pipeline command does before Exec.
+	queuedLoad bool
 }
 
 func (f *fakeScripter) ScriptLoad(ctx context.Context, script string) *StringCmd {
 	f.mu.Lock()
 	f.scriptLoadCalls++
+	loadErr := f.scriptLoadErr
+	queued := f.queuedLoad
 	f.mu.Unlock()
 
 	cmd := NewStringCmd(ctx)
+	if loadErr != nil {
+		cmd.SetErr(loadErr)
+		return cmd
+	}
+	if queued {
+		return cmd
+	}
 	cmd.SetVal(f.hashToReturn)
 	return cmd
 }
@@ -69,7 +91,7 @@ func (f *fakeScripter) EvalSha(ctx context.Context, sha1 string, keys []string, 
 	f.evalShaCalls++
 	f.lastEvalShaSHA = sha1
 	callNum := f.evalShaCalls
-	fail := f.failFirstEvalShaWithNoScr && callNum == 1
+	fail := (f.failFirstEvalShaWithNoScr && callNum == 1) || f.failEvalShaWithNoScr
 	f.mu.Unlock()
 
 	cmd := NewCmd(ctx)
@@ -97,7 +119,7 @@ func (f *fakeScripter) EvalShaRO(ctx context.Context, sha1 string, keys []string
 	f.evalShaROCalls++
 	f.lastEvalShaROSHA = sha1
 	callNum := f.evalShaROCalls
-	fail := f.failFirstEvalShaROWithNoScr && callNum == 1
+	fail := (f.failFirstEvalShaROWithNoScr && callNum == 1) || f.failEvalShaROWithNoScr
 	f.mu.Unlock()
 
 	cmd := NewCmd(ctx)
@@ -330,5 +352,194 @@ func TestScriptServerSHA_RunRO_QueuedLoadFallsBackToEvalRO(t *testing.T) {
 	}
 	if c.evalROCalls != 1 {
 		t.Fatalf("expected EvalRO 1 call, got %d", c.evalROCalls)
+	}
+}
+
+// TestScriptRun_HealsNoScriptWithLoadThenDigest pins the self-healing
+// sequence for the classic (client-computed SHA-1) script: NOSCRIPT must be
+// repaired with SCRIPT LOAD + an EVALSHA retry, never with a full-source EVAL,
+// and the next call must be a single digest call.
+func TestScriptRun_HealsNoScriptWithLoadThenDigest(t *testing.T) {
+	ctx := context.Background()
+	c := &fakeScripter{failFirstEvalShaWithNoScr: true}
+
+	s := NewScript("return 1")
+	want := s.Hash()
+	if err := s.Run(ctx, c, []string{"k"}).Err(); err != nil {
+		t.Fatalf("Run() err: %v", err)
+	}
+
+	if c.evalShaCalls != 2 {
+		t.Fatalf("expected EvalSha 2 calls (NOSCRIPT then retry), got %d", c.evalShaCalls)
+	}
+	if c.scriptLoadCalls != 1 {
+		t.Fatalf("expected ScriptLoad 1 call to heal the shard, got %d", c.scriptLoadCalls)
+	}
+	if c.evalCalls != 0 {
+		t.Fatalf("expected no source EVAL after a successful reload, got %d", c.evalCalls)
+	}
+	if c.lastEvalShaSHA != want {
+		t.Fatalf("retry sent digest %q, want %q", c.lastEvalShaSHA, want)
+	}
+
+	// Steady state: the healed shard answers one digest-sized round trip.
+	if err := s.Run(ctx, c, []string{"k"}).Err(); err != nil {
+		t.Fatalf("second Run() err: %v", err)
+	}
+	if c.evalShaCalls != 3 {
+		t.Fatalf("expected a single extra EvalSha on the next call, got %d total", c.evalShaCalls)
+	}
+	if c.scriptLoadCalls != 1 {
+		t.Fatalf("steady-state Run must not reload, got %d loads", c.scriptLoadCalls)
+	}
+	if c.evalCalls != 0 {
+		t.Fatalf("steady-state Run must not send EVAL, got %d", c.evalCalls)
+	}
+}
+
+func TestScriptRunRO_HealsNoScriptWithLoadThenDigest(t *testing.T) {
+	ctx := context.Background()
+	c := &fakeScripter{failFirstEvalShaROWithNoScr: true}
+
+	s := NewScript("return 1")
+	want := s.Hash()
+	if err := s.RunRO(ctx, c, []string{"k"}).Err(); err != nil {
+		t.Fatalf("RunRO() err: %v", err)
+	}
+
+	if c.evalShaROCalls != 2 {
+		t.Fatalf("expected EvalShaRO 2 calls, got %d", c.evalShaROCalls)
+	}
+	if c.scriptLoadCalls != 1 {
+		t.Fatalf("expected ScriptLoad 1 call, got %d", c.scriptLoadCalls)
+	}
+	if c.evalROCalls != 0 {
+		t.Fatalf("expected no EvalRO fallback, got %d", c.evalROCalls)
+	}
+	if c.lastEvalShaROSHA != want {
+		t.Fatalf("retry sent digest %q, want %q", c.lastEvalShaROSHA, want)
+	}
+}
+
+// TestScriptRun_FallsBackToEvalWhenReloadFails keeps the last-resort
+// guarantee: an unloadable shard (SCRIPT LOAD rejected) still makes progress
+// through EVAL, which itself repopulates the cache.
+func TestScriptRun_FallsBackToEvalWhenReloadFails(t *testing.T) {
+	ctx := context.Background()
+	c := &fakeScripter{
+		failFirstEvalShaWithNoScr: true,
+		scriptLoadErr:             proto.RedisError("ERR noauth"),
+	}
+
+	s := NewScript("return 1")
+	if err := s.Run(ctx, c, []string{"k"}).Err(); err != nil {
+		t.Fatalf("Run() err: %v", err)
+	}
+	if c.evalShaCalls != 1 {
+		t.Fatalf("expected one failed EvalSha, got %d", c.evalShaCalls)
+	}
+	if c.scriptLoadCalls != 1 {
+		t.Fatalf("expected one ScriptLoad attempt, got %d", c.scriptLoadCalls)
+	}
+	if c.evalCalls != 1 {
+		t.Fatalf("expected EVAL fallback 1 call, got %d", c.evalCalls)
+	}
+}
+
+// TestScriptRun_FallsBackToEvalWhenRetryStillNoScript covers the race window:
+// the cache is flushed again between SCRIPT LOAD and the retry, or a proxy
+// keeps answering NOSCRIPT.
+func TestScriptRun_FallsBackToEvalWhenRetryStillNoScript(t *testing.T) {
+	ctx := context.Background()
+	c := &fakeScripter{failEvalShaWithNoScr: true}
+
+	s := NewScript("return 1")
+	if err := s.Run(ctx, c, []string{"k"}).Err(); err != nil {
+		t.Fatalf("Run() err: %v", err)
+	}
+	if c.evalShaCalls != 2 {
+		t.Fatalf("expected EvalSha twice (attempt + retry), got %d", c.evalShaCalls)
+	}
+	if c.scriptLoadCalls != 1 {
+		t.Fatalf("expected ScriptLoad 1 call, got %d", c.scriptLoadCalls)
+	}
+	if c.evalCalls != 1 {
+		t.Fatalf("expected EVAL fallback 1 call, got %d", c.evalCalls)
+	}
+}
+
+// TestScriptRun_QueuedLoadFallsBackToEval pins the deferred-face contract for
+// the classic script: a SCRIPT LOAD buffered in a pipeline has no digest
+// before Exec, but the client-computed digest is still available, so the
+// helper retries EVALSHA with that digest and only uses EVAL when that retry
+// also reports NOSCRIPT — it must never issue an EVALSHA with an empty digest.
+func TestScriptRun_QueuedLoadFallsBackToEval(t *testing.T) {
+	ctx := context.Background()
+	c := &fakeScripter{
+		failEvalShaWithNoScr: true,
+		queuedLoad:           true,
+	}
+
+	s := NewScript("return 1")
+	if err := s.Run(ctx, c, []string{"k"}).Err(); err != nil {
+		t.Fatalf("Run() err: %v", err)
+	}
+	if c.evalShaCalls != 2 {
+		t.Fatalf("expected EvalSha attempt plus digest retry, got %d", c.evalShaCalls)
+	}
+	if c.scriptLoadCalls != 1 {
+		t.Fatalf("expected ScriptLoad 1 call, got %d", c.scriptLoadCalls)
+	}
+	if c.evalCalls != 1 {
+		t.Fatalf("expected EVAL fallback 1 call, got %d", c.evalCalls)
+	}
+}
+
+// TestScriptRun_HotCacheIsOneRoundTrip pins the common path: when the digest
+// is already cached server-side, Run is exactly one EVALSHA with no load and
+// no source transmission.
+func TestScriptRun_HotCacheIsOneRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	c := &fakeScripter{}
+
+	s := NewScript("return 1")
+	for i := 0; i < 3; i++ {
+		if err := s.Run(ctx, c, []string{"k"}).Err(); err != nil {
+			t.Fatalf("Run %d err: %v", i, err)
+		}
+	}
+	if c.evalShaCalls != 3 {
+		t.Fatalf("expected 3 EvalSha calls, got %d", c.evalShaCalls)
+	}
+	if c.scriptLoadCalls != 0 || c.evalCalls != 0 {
+		t.Fatalf("hot cache must need no load/eval, got loads=%d evals=%d", c.scriptLoadCalls, c.evalCalls)
+	}
+}
+
+// TestScriptServerSHA_Run_HealsAndStaysDigestOnly repeats the healing check
+// for the FIPS-style server-digest script, whose hash starts empty.
+func TestScriptServerSHA_Run_HealsAndStaysDigestOnly(t *testing.T) {
+	ctx := context.Background()
+	c := &fakeScripter{
+		hashToReturn:              strings.Repeat("f", 40),
+		failFirstEvalShaWithNoScr: true,
+	}
+
+	s := NewScriptServerSHA("return 1")
+	if err := s.Run(ctx, c, []string{"k"}).Err(); err != nil {
+		t.Fatalf("Run() err: %v", err)
+	}
+	if c.evalShaCalls != 2 || c.scriptLoadCalls != 1 || c.evalCalls != 0 {
+		t.Fatalf("unexpected calls: evalsha=%d load=%d eval=%d", c.evalShaCalls, c.scriptLoadCalls, c.evalCalls)
+	}
+	if s.Hash() != c.hashToReturn {
+		t.Fatalf("hash = %q, want %q", s.Hash(), c.hashToReturn)
+	}
+
+	if err := s.Run(ctx, c, []string{"k"}).Err(); err != nil {
+		t.Fatalf("second Run() err: %v", err)
+	}
+	if c.evalShaCalls != 3 || c.scriptLoadCalls != 1 || c.evalCalls != 0 {
+		t.Fatalf("steady state broken: evalsha=%d load=%d eval=%d", c.evalShaCalls, c.scriptLoadCalls, c.evalCalls)
 	}
 }

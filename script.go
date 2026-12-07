@@ -226,24 +226,89 @@ func (s *Script) EvalShaRO(ctx context.Context, c Scripter, keys []string, args 
 	return r
 }
 
-// Run optimistically uses EVALSHA to run the script. If script does not exist
-// it is retried using EVAL.
+// Run optimistically uses EVALSHA to run the script. On NOSCRIPT it heals the
+// server-side script cache with SCRIPT LOAD and retries EVALSHA, so a script
+// missing on one shard (after a scale-out, restart, failover or SCRIPT FLUSH)
+// recovers to a single digest-sized call instead of paying a full-source EVAL
+// on every subsequent request. EVAL with the source remains the last-resort
+// fallback when the reload cannot be completed.
 func (s *Script) Run(ctx context.Context, c Scripter, keys []string, args ...interface{}) *Cmd {
-	r := s.EvalSha(ctx, c, keys, args...)
-	if isNoScriptErr(r.Err()) {
-		return s.Eval(ctx, c, keys, args...)
-	}
-	return r
+	return s.run(ctx, c, keys, args, false)
 }
 
-// RunRO optimistically uses EVALSHA_RO to run the script. If script does not exist
-// it is retried using EVAL_RO.
+// RunRO optimistically uses EVALSHA_RO to run the script. It applies the same
+// SCRIPT LOAD + EVALSHA_RO self-healing as Run and falls back to EVAL_RO only
+// when the reload cannot be completed.
 func (s *Script) RunRO(ctx context.Context, c Scripter, keys []string, args ...interface{}) *Cmd {
-	r := s.EvalShaRO(ctx, c, keys, args...)
-	if isNoScriptErr(r.Err()) {
+	return s.run(ctx, c, keys, args, true)
+}
+
+// run implements the EVALSHA, SCRIPT LOAD, EVALSHA retry, EVAL fallback
+// sequence. The read-only flag selects the _RO command variants.
+//
+// On a deferred (autopipeline/pipeline) face the first EVALSHA is only
+// buffered, so its error is not readable yet: nothing is awaited here and the
+// buffered command is returned as-is, preserving the one-round-trip batching
+// contract. NOSCRIPT healing on that face happens when the caller reads the
+// result and retries, the same behavior the previous EVAL fallback relied on.
+func (s *Script) run(ctx context.Context, c Scripter, keys []string, args []interface{}, readOnly bool) *Cmd {
+	first := s.evalSha(ctx, c, keys, args, readOnly)
+	if !isNoScriptErr(first.Err()) {
+		return first
+	}
+
+	// Reload through SCRIPT LOAD. For server-side digests this also refreshes
+	// the cached hash. A queued load (pipelined face) carries no digest yet, in
+	// which case there is nothing safe to retry with: let EVAL carry the
+	// source, exactly as before.
+	load := c.ScriptLoad(ctx, s.src)
+	if err := load.Err(); err != nil {
+		return s.eval(ctx, c, keys, args, readOnly)
+	}
+	if s.serverSHA {
+		if digest := load.Val(); digest != "" {
+			s.mu.Lock()
+			s.hash = digest
+			s.mu.Unlock()
+		} else {
+			return s.eval(ctx, c, keys, args, readOnly)
+		}
+	}
+
+	s.mu.RLock()
+	hash := s.hash
+	s.mu.RUnlock()
+	if hash == "" {
+		return s.eval(ctx, c, keys, args, readOnly)
+	}
+
+	var retry *Cmd
+	if readOnly {
+		retry = c.EvalShaRO(ctx, hash, keys, args...)
+	} else {
+		retry = c.EvalSha(ctx, hash, keys, args...)
+	}
+	if isNoScriptErr(retry.Err()) {
+		// The cache can be flushed again between the load and the retry, and a
+		// misbehaving proxy may answer NOSCRIPT regardless. EVAL with the
+		// source still guarantees progress and itself repopulates the cache.
+		return s.eval(ctx, c, keys, args, readOnly)
+	}
+	return retry
+}
+
+func (s *Script) evalSha(ctx context.Context, c Scripter, keys []string, args []interface{}, readOnly bool) *Cmd {
+	if readOnly {
+		return s.EvalShaRO(ctx, c, keys, args...)
+	}
+	return s.EvalSha(ctx, c, keys, args...)
+}
+
+func (s *Script) eval(ctx context.Context, c Scripter, keys []string, args []interface{}, readOnly bool) *Cmd {
+	if readOnly {
 		return s.EvalRO(ctx, c, keys, args...)
 	}
-	return r
+	return s.Eval(ctx, c, keys, args...)
 }
 
 // isNoScriptErr reports whether err means "this digest is not cached", whether
