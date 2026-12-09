@@ -835,6 +835,11 @@ func (c *baseClient) initPooledConn(ctx context.Context, p pool.Pooler, cn *pool
 	}
 
 	if err := c.initConn(ctx, cn); err != nil {
+		// The dial connected but the handshake/initialization (HELLO, AUTH,
+		// init pipeline, OnConnect) failed midway, so the conn is unusable and
+		// gets removed. Surface it in Stats().Unusable instead of leaving that
+		// metric pinned to zero through handshake outages.
+		p.RecordUnusable()
 		p.Remove(ctx, cn, err)
 		if unwrapped := errors.Unwrap(err); unwrapped != nil {
 			return unwrapped
@@ -852,6 +857,7 @@ func (c *baseClient) initPooledConn(ctx context.Context, p pool.Pooler, cn *pool
 		err := fmt.Errorf("redis: connection is not usable")
 		// Remove rather than abandon: an unacquirable conn left outside the
 		// pool's accounting would leak its slot.
+		p.RecordUnusable()
 		p.Remove(ctx, cn, err)
 		return err
 	}

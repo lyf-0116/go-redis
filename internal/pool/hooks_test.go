@@ -350,8 +350,10 @@ func TestPutConnEvictsOnIdleFullInvokesOnRemove(t *testing.T) {
 	if hook.OnRemoveCalled != 1 {
 		t.Errorf("Expected OnRemove to fire once for idle-full eviction, got %d", hook.OnRemoveCalled)
 	}
-	if got := p.Stats().StaleConns; got != 1 {
-		t.Errorf("Expected StaleConns=1, got %d", got)
+	// An idle-pool-full eviction is not an expired-cleanup close, so it must
+	// not inflate StaleConns (only the lifetime reaper counts those).
+	if got := p.Stats().StaleConns; got != 0 {
+		t.Errorf("Expected StaleConns=0 for idle-full eviction, got %d", got)
 	}
 }
 

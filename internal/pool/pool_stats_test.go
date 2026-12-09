@@ -34,8 +34,13 @@ func TestStatsExcludesPendingIdleDials(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("idle dial did not start")
 	}
-	if reserved := p.idleConnsLen.Load(); reserved != 1 {
-		t.Fatalf("reserved idle connections = %d, want 1", reserved)
+	// The pending dial occupies a reservation, not a real idle slot: the
+	// reported idle atom stays 0 while idleReservations holds the in-flight one.
+	if reserved := p.idleReservations.Load(); reserved != 1 {
+		t.Fatalf("idle reservations = %d, want 1", reserved)
+	}
+	if idle := p.idleConnsLen.Load(); idle != 0 {
+		t.Fatalf("idleConnsLen during pending dial = %d, want 0", idle)
 	}
 	stats := p.Stats()
 	if stats.TotalConns != 0 || stats.IdleConns != 0 {
@@ -82,8 +87,19 @@ func TestStatsConcurrentSnapshot(t *testing.T) {
 
 	for i := 0; i < 10000; i++ {
 		stats := p.Stats()
-		if stats.TotalConns != stats.IdleConns {
-			t.Fatalf("inconsistent snapshot: total=%d idle=%d", stats.TotalConns, stats.IdleConns)
+		// Stats() reads the idle atom under connsMu together with the conns
+		// map. In the same locked snapshot the atom must equal the real slice
+		// length (the invariant every slice mutation maintains).
+		p.connsMu.Lock()
+		sliceLen := uint32(len(p.idleConns))
+		lockedAtom := uint32(p.idleConnsLen.Load())
+		p.connsMu.Unlock()
+		if lockedAtom != sliceLen {
+			t.Fatalf("idle atom=%d != len(idleConns)=%d", lockedAtom, sliceLen)
+		}
+		if stats.TotalConns < stats.IdleConns {
+			t.Fatalf("Stats not self-consistent: idle=%d > total=%d",
+				stats.IdleConns, stats.TotalConns)
 		}
 	}
 }

@@ -23,6 +23,7 @@ func (s *stubPooler) Put(context.Context, *Conn)         { s.put = true }
 func (s *stubPooler) Remove(_ context.Context, _ *Conn, _ error) {
 	s.removed = true
 }
+
 func (s *stubPooler) RemoveWithoutTurn(ctx context.Context, cn *Conn, reason error) {
 	s.Remove(ctx, cn, reason)
 }
@@ -33,6 +34,7 @@ func (s *stubPooler) Stats() *Stats           { return &Stats{} }
 func (s *stubPooler) Close() error            { return nil }
 func (s *stubPooler) AddPoolHook(PoolHook)    {}
 func (s *stubPooler) RemovePoolHook(PoolHook) {}
+func (s *stubPooler) RecordUnusable()         {}
 
 // A connection marked for removal on release must not be served to the next
 // sticky Get: it may hold unread replies, and reusing it desyncs the reply

@@ -25,6 +25,7 @@ func (s *atomicStubPooler) Put(context.Context, *Conn)         { s.puts.Add(1) }
 func (s *atomicStubPooler) Remove(_ context.Context, _ *Conn, _ error) {
 	s.removes.Add(1)
 }
+
 func (s *atomicStubPooler) RemoveWithoutTurn(ctx context.Context, cn *Conn, reason error) {
 	s.Remove(ctx, cn, reason)
 }
@@ -35,6 +36,7 @@ func (s *atomicStubPooler) Stats() *Stats           { return &Stats{} }
 func (s *atomicStubPooler) Close() error            { return nil }
 func (s *atomicStubPooler) AddPoolHook(PoolHook)    {}
 func (s *atomicStubPooler) RemovePoolHook(PoolHook) {}
+func (s *atomicStubPooler) RecordUnusable()         {}
 
 // TestStickyConnPoolGetRejectsBadConnAfterRemove verifies that a goroutine
 // already parked on StickyConnPool.Get cannot receive a connection that the

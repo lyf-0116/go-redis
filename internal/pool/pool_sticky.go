@@ -306,3 +306,5 @@ func (p *StickyConnPool) Stats() *Stats {
 func (p *StickyConnPool) AddPoolHook(hook PoolHook) {}
 
 func (p *StickyConnPool) RemovePoolHook(hook PoolHook) {}
+
+func (p *StickyConnPool) RecordUnusable() {}

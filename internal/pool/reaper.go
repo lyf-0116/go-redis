@@ -72,6 +72,10 @@ func (p *ConnPool) takeExpiredIdleLocked(nowNs int64) []*Conn {
 			// (refreshing its idle time) between the first check and the claim.
 			// Undo the claim if it is no longer expired, or not tracked here.
 			if p.expiredIdle(cn, nowNs) && p.forgetConn(cn) {
+				// Only a conn the reaper itself proved expired and actually
+				// removed counts toward StaleConns. Eviction/hook/exhaustion
+				// removals use the generic paths and are never counted here.
+				p.recordStaleConn()
 				removed = append(removed, cn)
 				continue
 			}

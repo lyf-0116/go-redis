@@ -261,6 +261,11 @@ type Pooler interface {
 	// For normal removal after Get(), use Remove() instead.
 	RemoveWithoutTurn(context.Context, *Conn, error)
 
+	// RecordUnusable counts a connection that could not be made usable (a
+	// connected dial whose handshake/initialization failed midway) and is being
+	// torn down. It backs Stats().Unusable so the metric is not pinned to zero.
+	RecordUnusable()
+
 	Close() error
 }
 
@@ -334,8 +339,15 @@ type ConnPool struct {
 	// with conns it counts both pooled and dedicated connections, under connsMu.
 	pendingConns int
 
-	poolSize            atomic.Int32
-	idleConnsLen        atomic.Int32
+	poolSize     atomic.Int32
+	idleConnsLen atomic.Int32
+	// idleReservations counts MinIdleConns dials whose slot is reserved in
+	// checkMinIdleConns before the conn exists. idleConnsLen itself stays equal
+	// to len(idleConns) at all times, so a pending dial is never shown as an
+	// open idle connection. All moves of the idle slice happen under connsMu,
+	// which keeps the atomic idle count and the slice length identical at every
+	// instant.
+	idleReservations    atomic.Int32
 	idleCheckInProgress atomic.Bool
 	idleCheckNeeded     atomic.Bool
 
@@ -572,7 +584,8 @@ func (p *ConnPool) checkMinIdleConns() {
 
 		// Only create idle connections if we haven't reached the total pool size limit
 		// MinIdleConns should be a subset of PoolSize, not additional connections
-		for p.poolSize.Load() < p.cfg.PoolSize && p.idleConnsLen.Load() < minIdle {
+		for p.poolSize.Load() < p.cfg.PoolSize &&
+			p.idleConnsLen.Load()+p.idleReservations.Load() < minIdle {
 			// Prewarm is opportunistic: never hold a pool turn while waiting
 			// behind dedicated dials, which do not acquire turns themselves.
 			if !p.tryAcquireDialSlot() {
@@ -587,7 +600,13 @@ func (p *ConnPool) checkMinIdleConns() {
 			}
 
 			p.poolSize.Add(1)
-			p.idleConnsLen.Add(1)
+			// The idle slot is reserved before the conn exists so concurrent
+			// checks do not over-dial the floor. Reservations are tracked
+			// separately: idleConnsLen stays equal to the real idle slice at
+			// all times, so Stats/IdleLen never report a conn that does not
+			// exist yet. The reservation is converted into an idle count only
+			// once addIdleConn actually appends the conn.
+			p.idleReservations.Add(1)
 			go func() {
 				added := false
 				defer func() {
@@ -602,7 +621,7 @@ func (p *ConnPool) checkMinIdleConns() {
 				defer func() {
 					if err := recover(); err != nil {
 						p.poolSize.Add(-1)
-						p.idleConnsLen.Add(-1)
+						p.idleReservations.Add(-1)
 
 						p.freeTurn()
 						internal.Logger.Printf(context.Background(), "addIdleConn panic: %+v", err)
@@ -613,7 +632,7 @@ func (p *ConnPool) checkMinIdleConns() {
 				added = err == nil
 				if err != nil && err != ErrClosed {
 					p.poolSize.Add(-1)
-					p.idleConnsLen.Add(-1)
+					p.idleReservations.Add(-1)
 				}
 				p.freeTurn()
 			}()
@@ -661,6 +680,11 @@ func (p *ConnPool) addIdleConn() error {
 	// It is not allowed to add new connections to the closed connection pool.
 	if p.closed() {
 		_ = cn.Close()
+		// The dial succeeded but the pool closed before the conn could park:
+		// drop its reservation so the idle bookkeeping does not retain a slot
+		// for a conn that never enters the idle slice. The caller (the prewarm
+		// goroutine) does not undo reservations on ErrClosed, so do it here.
+		p.idleReservations.Add(-1)
 		return ErrClosed
 	}
 
@@ -668,6 +692,11 @@ func (p *ConnPool) addIdleConn() error {
 	p.pendingConns--
 	reserved = false
 	p.idleConns = append(p.idleConns, cn)
+	// The reservation becomes a real idle conn: drop the reservation and bump
+	// the idle atom by one, keeping idleConnsLen == len(idleConns). Both run
+	// under connsMu alongside the slice append.
+	p.idleConnsLen.Add(1)
+	p.idleReservations.Add(-1)
 
 	return nil
 }
@@ -1979,13 +2008,30 @@ func (p *ConnPool) forgetConn(cn *Conn) bool {
 		return false
 	}
 	delete(p.conns, cid)
-	atomic.AddUint32(&p.stats.StaleConns, 1)
 
 	// Decrement pool size counter when removing a connection
 	if cn.pooled {
 		p.poolSize.Add(-1)
 	}
 	return true
+}
+
+// recordStaleConn accounts for one connection that the lifetime reaper is
+// closing because it exceeded ConnMaxLifetime/ConnMaxIdleTime. It is the only
+// place StaleConns moves: evictions (idle pool full), hook rejections, pool
+// exhaustion and auth/dial failures remove conns through the generic paths and
+// must not inflate the expired-cleanup number. Caller holds connsMu.
+func (p *ConnPool) recordStaleConn() {
+	atomic.AddUint32(&p.stats.StaleConns, 1)
+}
+
+// RecordUnusable accounts for a connection that could not be made usable —
+// a dial that connected but whose handshake/initialization failed midway
+// (HELLO/AUTH/init pipeline/OnConnect), so the conn is torn down instead of
+// serving. Without this, Stats().Unusable stays zero even through handshake
+// outages and on-call is misled. Idempotent per failed-conn disposal.
+func (p *ConnPool) RecordUnusable() {
+	atomic.AddUint32(&p.stats.Unusable, 1)
 }
 
 // removeConn removes a connection from the pool's internal data structures.
@@ -2020,10 +2066,12 @@ func (p *ConnPool) Len() int {
 
 // IdleLen returns number of idle connections.
 func (p *ConnPool) IdleLen() int {
-	p.connsMu.Lock()
-	n := p.idleConnsLen.Load()
-	p.connsMu.Unlock()
-	return int(n)
+	// Single source of truth for the real idle length. The atomic is kept in
+	// lockstep with len(idleConns) under connsMu at every mutation; in-flight
+	// MinIdleConns reservations are tracked separately in idleReservations and
+	// excluded, so this always equals the true slice length without taking the
+	// lock on the hot Get/Put path.
+	return int(p.idleConnsLen.Load())
 }
 
 // Name returns the pool's configured name, which is stamped on every
@@ -2106,8 +2154,12 @@ func (p *ConnPool) usableIdleLen() int {
 func (p *ConnPool) Stats() *Stats {
 	p.connsMu.Lock()
 	totalConns := len(p.conns)
-	// idleConnsLen also includes reservations for MinIdleConns dials.
-	idleConns := len(p.idleConns)
+	// Read the idle atom under the same lock as the conns map. Every slice
+	// mutation updates both under connsMu, so within this snapshot the idle
+	// count and the total count are mutually consistent (idle can never be
+	// observed above total), while the Get/Put hot path still reads the atom
+	// without taking the lock.
+	idleConns := int(p.idleConnsLen.Load())
 	p.connsMu.Unlock()
 
 	return &Stats{
@@ -2417,6 +2469,7 @@ func (p *ConnPool) Close() error {
 	p.poolSize.Store(0)
 	p.idleConns = nil
 	p.idleConnsLen.Store(0)
+	p.idleReservations.Store(0)
 	p.connsMu.Unlock()
 
 	if hookManager := p.hookManager.Load(); hookManager != nil {

@@ -115,6 +115,8 @@ func (mp *mockPool) Close() error {
 	return nil
 }
 
+func (mp *mockPool) RecordUnusable() {}
+
 // TestConnectionHook tests the Redis connection processor functionality
 func TestConnectionHook(t *testing.T) {
 	// Create a base dialer for testing

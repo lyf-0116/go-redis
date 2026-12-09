@@ -133,3 +133,5 @@ func (p *SingleConnPool) Stats() *Stats {
 func (p *SingleConnPool) AddPoolHook(_ PoolHook) {}
 
 func (p *SingleConnPool) RemovePoolHook(_ PoolHook) {}
+
+func (p *SingleConnPool) RecordUnusable() {}
